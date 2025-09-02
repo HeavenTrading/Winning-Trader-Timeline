@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Trading Timeline — Plotly</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
+  <style>
+    /* Aspect general al paginii și toolbar-ului */
+    body{font-family:system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin:16px;}
+    .toolbar{display:flex; gap:8px; align-items:center; margin-bottom:8px; flex-wrap:wrap}
+    .toolbar label{font-weight:600}
+    #chart{width:100%; max-width:1400px; margin:auto}
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <label for="year">Year:</label>
+    <input id="year" type="number" value="" min="2000" max="2100" style="width:95px" />
+    <button id="renderBtn">Render / Refresh</button>
+    <span style="opacity:.75">Tipe: Change year and touch “Render”. Line <b style="color:#1f77b4">Today</b> automatically move .</span>
+  </div>
+  <div id="chart"></div>
+
+<script>
+(function(){
+  // ---------- Helpers: date/time ----------
+  const MS_PER_DAY = 24*60*60*1000;
+
+  // Creează o dată UTC (evită deplasările cauzate de fusul orar local)
+  function dUTC(y,m,d){ return new Date(Date.UTC(y, m-1, d)); }
+
+  // Formatare YYYY-MM-DD (folosită de axa X a lui Plotly)
+  function ymdStr(date){ return date.toISOString().slice(0,10); }
+
+  // n-lea weekday din lună: weekday = 0(D) ... 6(S), n=1..5
+  function nthWeekdayOfMonth(year, month, weekday, n){
+    const first = dUTC(year, month, 1);
+    const firstWd = first.getUTCDay();
+    const delta = ((weekday - firstWd + 7) % 7) + (n-1)*7;
+    return new Date(first.getTime() + delta*MS_PER_DAY);
+  }
+
+  // Ultimul weekday din lună: weekday = 0(D) ... 6(S)
+  function lastWeekdayOfMonth(year, month, weekday){
+    const firstNext = (month===12) ? dUTC(year+1, 1, 1) : dUTC(year, month+1, 1);
+    const last = new Date(firstNext.getTime() - MS_PER_DAY);
+    const lastWd = last.getUTCDay();
+    const delta = ((lastWd - weekday + 7) % 7);
+    return new Date(last.getTime() - delta*MS_PER_DAY);
+  }
+
+  // ---------- Business rules: perioadele unui an ----------
+  function buildPeriods(year){
+    // DST (NY vs London)
+    const dstMarchStart = nthWeekdayOfMonth(year, 3, 0, 2);      // a 2-a duminică din martie (NY)
+    const dstMarchEnd   = lastWeekdayOfMonth(year, 3, 0);        // ultima duminică din martie (London)
+    const dstOctLondon  = lastWeekdayOfMonth(year, 10, 0);       // ultima duminică din octombrie (London)
+    const dstNovNY      = nthWeekdayOfMonth(year, 11, 0, 1);     // prima duminică din noiembrie (NY)
+
+    // Ferestre de low-liquidity
+    const janStart = dUTC(year, 1, 1),  janEnd = dUTC(year, 1, 5);
+    const decStart = dUTC(year, 12, 5), decEnd = dUTC(year, 12, 31);
+
+    // Vară
+    const summerStart = dUTC(year, 6, 1), summerEnd = dUTC(year, 8, 31);
+
+    // ✅ o singură culoare (cu transparență) pentru „Tradable” și balonul aferent
+    const tradableColor = "rgba(139,216,139,.35)";
+
+    return {
+      avoid: [
+        {label:"DST transition (March)\nNY vs London",     start: dstMarchStart, end: dstMarchEnd, color:"#e74c3c"},
+        {label:"DST transition (Oct–Nov)\nLondon vs NY",   start: dstOctLondon,  end: dstNovNY,    color:"#e74c3c"},
+        {label:"Low-liquidity (Jan 1–5)",                  start: janStart,      end: janEnd,      color:"#e74c3c"},
+        {label:"Low-liquidity (Dec 5–31)",                 start: decStart,      end: decEnd,      color:"#e74c3c"},
+      ],
+      summer:   {label:"Summer low-liquidity (Jun–Aug)",   start: summerStart,   end: summerEnd,   color:"#f1c40f"},
+      tradable: {label:"Normal Trading",                   start: dUTC(year,1,1),end: dUTC(year,12,31), color: tradableColor},
+      yearStart: dUTC(year,1,1),
+      yearEnd:   dUTC(year,12,31),
+      sept1:     dUTC(year,9,1)
+    };
+  }
+
+  // ---------- Anotații pentru etichetele de start/sfârșit (rotite) ----------
+  function startEndAnnotations(items, y){
+    const ann = [];
+    items.forEach(it=>{
+      ann.push({
+        x: ymdStr(it.start), y, xref:"x", yref:"y",
+        text: it.start.toLocaleDateString('en-GB', {day:'2-digit', month:'short'}),
+        showarrow:false, textangle:-90,
+        // Bold prin familie „Arial Black” (Plotly nu are proprietatea weight)
+        font:{size:11, family:"Arial Black, Arial, sans-serif", color:"#000"}
+      });
+      ann.push({
+        x: ymdStr(it.end), y, xref:"x", yref:"y",
+        text: it.end.toLocaleDateString('en-GB', {day:'2-digit', month:'short'}),
+        showarrow:false, textangle:-90,
+        font:{size:11, family:"Arial Black, Arial, sans-serif", color:"#000"}
+      });
+    });
+    return ann;
+  }
+
+  // ---------- Marcaje gri pentru zilele 1 și 15 din fiecare lună ----------
+  function markersEvery1and15(year){
+    const xs=[], ys=[], texts=[];
+    for(let m=1; m<=12; m++){
+      [1,15].forEach(d=>{
+        const lastDay = new Date(Date.UTC(year, m, 0)).getUTCDate();
+        if(d<=lastDay){
+          xs.push(ymdStr(dUTC(year,m,d)));
+          ys.push(-0.45);
+          texts.push(`${d}/${m}`);
+        }
+      });
+    }
+    return {
+      x: xs, y: ys, text: texts,
+      mode:"markers+text", type:"scatter",
+      marker:{size:5, color:"rgba(0,0,0,.35)"},
+      textposition:"bottom center", textfont:{size:8},
+      hoverinfo:"skip", showlegend:false
+    };
+  }
+
+  // ---------- Construiește figura Plotly ----------
+  function buildFigure(year){
+    const P = buildPeriods(year);
+    const shapes = [];
+    const annotations = [];
+
+    // 1) Linia de bază (axă groasă în centru)
+    shapes.push({type:"line", x0: ymdStr(P.yearStart), x1: ymdStr(P.yearEnd), y0:0, y1:0, line:{color:"black", width:3}});
+
+    // 2) Banda „Tradable (green)” — folosește culoarea comună P.tradable.color
+    shapes.push({
+      type:"rect",
+      x0: ymdStr(P.tradable.start), x1: ymdStr(P.tradable.end),
+      y0:-0.25, y1:0.25,
+      fillcolor: P.tradable.color,
+      line:{color:"black", width:1}
+    });
+
+    // 3) Banda de vară (galben)
+    shapes.push({
+      type:"rect",
+      x0: ymdStr(P.summer.start), x1: ymdStr(P.summer.end),
+      y0:-0.25, y1:0.25,
+      fillcolor:"#f1c40f",
+      line:{color:"black", width:1}
+    });
+
+    // 4) Blocurile „Avoid” (roșu)
+    P.avoid.forEach(a=>{
+      shapes.push({
+        type:"rect",
+        x0: ymdStr(a.start), x1: ymdStr(a.end),
+        y0:-0.25, y1:0.25,
+        fillcolor:a.color,
+        line:{color:"black", width:1}
+      });
+    });
+
+    // 5) Baloanele „Avoid” — COBORÂTE + EȘALONATE (evită suprapunerea)
+    //    redLevels sunt înălțimi (pe axa Y) la care alternăm etichetele.
+    const redLevels = [0.95, 1.18, 1.0, 0.70]; // toate < 1.2 => mai jos decât înainte
+    P.avoid.forEach((a, i)=>{
+      const xm = new Date((a.start.getTime() + a.end.getTime())/2); // poziția pe X = mijlocul perioadei
+      annotations.push({
+        x: ymdStr(xm),
+        y: redLevels[i % redLevels.length],  // eșalonare pentru a nu se suprapune
+        xref:"x", yref:"y",
+        text: `${a.label}<br>${a.start.toLocaleDateString('en-GB',{day:'2-digit',month:'short'})} → ${a.end.toLocaleDateString('en-GB',{day:'2-digit',month:'short'})}`,
+        showarrow:true, arrowhead:2,
+        ax:0, ay:-50,                      // săgeată mai scurtă (textul stă mai jos)
+        bgcolor:a.color, bordercolor:"black", borderwidth:1,
+        font:{size:14, color:"#000", family:"Arial"},
+        align:"center"
+      });
+    });
+
+    // 6) Balonul „Summer”
+    
+{
+  const a = P.summer;
+  const xm = new Date((a.start.getTime() + a.end.getTime())/2);
+  annotations.push({
+    x: ymdStr(xm), y: 0.95, xref:"x", yref:"y",
+    text: `${a.label}<br>${a.start.toLocaleDateString('en-GB',{day:'2-digit',month:'short'})} → ${a.end.toLocaleDateString('en-GB',{day:'2-digit',month:'short'})}<br>Recommended use a lower risk`,
+    showarrow:true, arrowhead:2, ax:0, ay:-55,
+    bgcolor:a.color, bordercolor:"black",
+    font:{size:14, color:"#000"}, align:"center"
+  });
+}
+
+
+    // 7) Balonul „Normal Trading – Green Zone”
+    {
+      const a = P.tradable;
+      annotations.push({
+        x: ymdStr(dUTC(year,5,1)),  // 👉 Poziția pe X (mutat spre stânga, pe 1 mai). Schimb-o ușor aici.
+        y: 0.65,                    // poziția pe Y
+        xref:"x", yref:"y",
+        text: "Normal Trading - Green Zone",
+        showarrow:true, arrowhead:2, ax:0, ay:-40,
+        bgcolor: a.color,           // 👉 aceeași culoare (și transparență) cu banda verde
+        bordercolor:"black",
+        font:{size:12, color:"#0b3d17"}   // text verde-închis pe fundalul verde deschis
+      });
+    }   
+
+ // 7) Balonul „Normal Trading – Green Zone”
+    {
+      const a = P.tradable;
+      annotations.push({
+        x: ymdStr(dUTC(year,2,5)),  // 👉 Poziția pe X (mutat spre stânga, pe 1 mai). Schimb-o ușor aici.
+        y: 0.65,                    // poziția pe Y
+        xref:"x", yref:"y",
+        text: "Normal Trading - Green Zone",
+        showarrow:true, arrowhead:2, ax:0, ay:-40,
+        bgcolor: a.color,           // 👉 aceeași culoare (și transparență) cu banda verde
+        bordercolor:"black",
+        font:{size:12, color:"#0b3d17"}   // text verde-închis pe fundalul verde deschis
+      });
+    }
+
+// 7) Balonul „Normal Trading – Green Zone”
+    {
+      const a = P.tradable;
+      annotations.push({
+        x: ymdStr(dUTC(year,9,28)),  // 👉 Poziția pe X (mutat spre stânga, pe 1 mai). Schimb-o ușor aici.
+        y: 0.65,                    // poziția pe Y
+        xref:"x", yref:"y",
+        text: "Normal Trading - Green Zone",
+        showarrow:true, arrowhead:2, ax:0, ay:-40,
+        bgcolor: a.color,           // 👉 aceeași culoare (și transparență) cu banda verde
+        bordercolor:"black",
+        font:{size:12, color:"#0b3d17"}   // text verde-închis pe fundalul verde deschis
+      });
+    }
+// 7) Balonul „Normal Trading – Green Zone”
+    {
+      const a = P.tradable;
+      annotations.push({
+        x: ymdStr(dUTC(year,11,17)),  // 👉 Poziția pe X (mutat spre stânga, pe 1 mai). Schimb-o ușor aici.
+        y: 0.48,                    // poziția pe Y
+        xref:"x", yref:"y",
+        text: "Normal Trading - Green Zone",
+        showarrow:true, arrowhead:2, ax:0, ay:-40,
+        bgcolor: a.color,           // 👉 aceeași culoare (și transparență) cu banda verde
+        bordercolor:"black",
+        font:{size:12, color:"#0b3d17"}   // text verde-închis pe fundalul verde deschis
+      });
+    }
+
+
+    // 8) Etichetele verticale „start/end” (bold) — ridicate puțin
+    annotations.push(...startEndAnnotations([P.summer], 0.50));
+    annotations.push(...startEndAnnotations(P.avoid, 0.50));
+
+    // 9) Traseu cu marcajele gri (1 și 15 ale fiecărei luni)
+    const dotsTrace = markersEvery1and15(year);
+
+  // 10) Linia „Today” (repoziționată automat la fiecare minut)
+const today = new Date();
+shapes.push({
+  type:"line",
+  x0: today, x1: today, y0:-0.9, y1:2.1,
+  line:{color:"#1f77b4", width:3}
+});
+
+// Eticheta de jos (Today + data)
+annotations.push({
+  x: today, y:-0.8, xref:"x", yref:"y",
+  text: `Today<br>${today.toLocaleDateString('en-GB',{day:'2-digit', month:'short', year:'numeric'})}`,
+  showarrow:false,
+  font:{size:13, color:"#1f77b4"},
+  bgcolor:"white", bordercolor:"#1f77b4", borderwidth:1,
+  yanchor:"top"
+});
+
+// ✅ Eticheta de sus (We are here)
+annotations.push({
+  x: today, y:2.1, xref:"x", yref:"y",
+  text: "We are here",
+  showarrow:false,
+  font:{size:13, color:"#1f77b4", weight:"bold"},
+  bgcolor:"white", bordercolor:"#1f77b4", borderwidth:1,
+  yanchor:"bottom"   // ancora jos, ca să se lipească de capătul de sus al liniei
+});
+
+
+    // 11) Layout-ul general al graficului
+    const layout = {
+      title: {text: `Tradable (green) vs Recomanded Avoid (red/yellow) periods – Timeline ${year}`, font:{size:20}},
+      margin: {l:40, r:20, t:60, b:50},
+      xaxis: {type:"date", tickformat:"%b", dtick:"M1", showgrid:true, gridcolor:"rgba(0,0,0,.15)"},
+      yaxis: {range:[-0.9, 2.2], visible:false},
+      shapes, annotations,
+      showlegend:false
+    };
+
+    // 12) Datele trimise către Plotly (al doilea trace este invizibil, ajută la hover)
+    const data = [
+      dotsTrace,
+      {x:[ymdStr(P.yearStart), ymdStr(P.yearEnd)], y:[0,0], mode:"lines", line:{width:0}, hoverinfo:"skip", showlegend:false}
+    ];
+
+    return {data, layout};
+  }
+
+  // ---------- Render + actualizare „Today” ----------
+  let todayShapeIndex = null;
+  let todayAnnoIndex  = null;
+
+  function render(year){
+    const fig = buildFigure(year);
+
+    // Index-urile ultimelor elemente adăugate (linia Today + anotația Today)
+    todayShapeIndex = fig.layout.shapes.length - 1;
+    todayAnnoIndex  = fig.layout.annotations.length - 1;
+
+    Plotly.newPlot('chart', fig.data, fig.layout, {displayModeBar:true, responsive:true});
+    updateToday(); // poziționează imediat
+    if(window._todayTimer) clearInterval(window._todayTimer);
+    window._todayTimer = setInterval(updateToday, 60*1000); // actualizează la fiecare minut
+  }
+
+  function updateToday(){
+    const now = new Date();
+    const relayout = {};
+    relayout[`shapes[${todayShapeIndex}].x0`] = now;
+    relayout[`shapes[${todayShapeIndex}].x1`] = now;
+    relayout[`annotations[${todayAnnoIndex}].x`] = now;
+    Plotly.relayout('chart', relayout);
+  }
+
+  // ---------- UI ----------
+  const yearInput = document.getElementById('year');
+  yearInput.value = new Date().getFullYear();
+  document.getElementById('renderBtn').addEventListener('click', () => render(+yearInput.value));
+
+  // Render inițial
+  render(+yearInput.value);
+})();
+</script>
+</body>
+</html>
